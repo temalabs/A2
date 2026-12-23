@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="lv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A2 lasītprasmes trenažieris</title>
+<style>
+body{margin:0;background:#fff;color:#000;font:16px/1.45 Verdana,sans-serif}
+main{max-width:800px;margin:0 auto;padding:16px}
+header{position:sticky;top:0;background:#fff;border-bottom:2px solid #6f53a3;padding:8px;text-align:center}
+button{font:inherit;padding:7px 14px;margin:3px;border:2px solid #6f53a3;background:#fff;border-radius:4px;cursor:pointer}
+button.on{background:#6f53a3;color:#fff}
+h1{font:bold 24px Calibri,Carlito,sans-serif;text-align:center}
+h2{font-size:17px;text-align:center}
+.icon{width:84px;height:84px;border:7px solid #6f53a3;border-radius:50%;margin:auto;display:grid;place-items:center;font-size:40px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{border:1px solid #000;padding:5px;vertical-align:top}
+th{background:#e9d2fd}
+.box{background:#deebf7;border:1px solid #000;padding:14px;margin-top:28px;white-space:pre-line;text-align:center}
+.q{padding:4px 8px;margin:4px 0}.q label{display:block;padding:3px;cursor:pointer}
+.ads{background:#bdd4ee;display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:10px;margin-top:28px;font-size:14px}
+.ad{background:#fff;padding:10px 10px 30px;position:relative;text-align:center}
+.ad b{position:absolute;right:0;bottom:0;background:#e3e3e3;color:#1f3864;font-size:22px;padding:2px 10px}
+.sit{display:flex;gap:16px;align-items:start;justify-content:space-between}
+select{font:inherit;padding:5px;min-width:90px;max-width:100%}
+.gap{border:8px solid #deebf7;padding:18px;line-height:2.6}
+.ok{background:#d6f5d6;outline:2px solid #1a8f2a}.bad{background:#ffdada;outline:2px solid #c81e1e}
+.note{font-size:14px;line-height:1.4;border-left:4px solid #c81e1e;padding-left:8px;margin:6px 0}
+.verdict{font-size:40px;font-weight:bold;text-align:center}
+@media(max-width:600px){.ads{grid-template-columns:1fr}.sit{display:block}.verdict{font-size:28px}}
+</style>
+</head>
+<body>
+<header id="bar" hidden></header>
+<main id="app"></main>
+<script>
+const WORKER_URL = 'https://ТВОЙ-ВОРКЕР.workers.dev'; // ← замени
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const HEAD = '<div class="icon">📖</div><h1>Lasītprasmes pārbaudes uzdevumi</h1>';
+let D, Q, blocks, ans, end, timer, view, done;
+
+function start(msg = '') {
+  clearInterval(timer); $('bar').hidden = true;
+  $('app').innerHTML = HEAD + `<table><tr><th>Uzdevums</th><th>Kas jādara?</th><th>Punkti</th></tr>
+  <tr><td>1. uzdevums</td><td>Jāatzīmē, kurš apgalvojums atbilst tekstam.</td><td>4</td></tr>
+  <tr><td>2. uzdevums</td><td>Jāatzīmē aprakstam atbilstošais sludinājums.</td><td>6</td></tr>
+  <tr><td>3. uzdevums</td><td>Jāizvēlas pareizais vārds.</td><td>5</td></tr></table>
+  <p>Ilgums – 30 minūtes. Minimālais – 9 punkti (60 %).</p>
+  <p style="color:#c81e1e">${esc(msg)}</p><button onclick="load()">Sākt eksāmenu</button>`;
+}
+
+async function load() {
+  $('app').innerHTML = HEAD + '<p style="text-align:center">Uzdevumi tiek veidoti… (līdz 1 minūtei)</p>';
+  try {
+    const r = await fetch(WORKER_URL, { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) throw Error(d.error);
+    build(d);
+  } catch (e) { start('Kļūda: ' + e.message + '. Mēģiniet vēlreiz.'); }
+}
+
+function build(d) {
+  D = d; ans = {}; done = false;
+  const ads = [...d.pairs.map(p => p.ad), ...d.extra];
+  blocks = [0, 1, 2].map(k => shuffle([2*k, 2*k+1, 6 + k % 2, (2*k+2) % 6]));
+  Q = [
+    ...d.t1.map((x, i) => ({ k: 'a'+i, t: 0, o: x.options, a: x.answer, why: x.why })),
+    ...d.pairs.map((p, i) => ({ k: 'b'+i, t: 1, o: ['A','B','C','D'], a: blocks[i >> 1].indexOf(i), why: p.why })),
+    ...d.t3.gaps.map((g, i) => ({ k: 'c'+i, t: 2, o: g.options, a: g.answer, why: g.why }))
+  ];
+  D.ads = ads; end = Date.now() + 30 * 60000;
+  $('bar').hidden = false; go(0);
+  timer = setInterval(tick, 500);
+}
+
+function tick() {
+  const s = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+  if ($('time')) $('time').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  if (!s) finish();
+}
+
+function go(n) {
+  view = n;
+  $('bar').innerHTML = '⏱ <b id="time"></b> ' + ['1. uzdevums','2. uzdevums','3. uzdevums','Saglabāt']
+    .map((t, i) => `<button class="${i === n ? 'on' : ''}" onclick="go(${i})">${t}</button>`).join('');
+  $('app').innerHTML = n === 3 ? overview() : HEAD + task(n) +
+    `<p>${n ? `<button onclick="go(${n-1})">← Atpakaļ</button>` : ''}<button onclick="go(${n+1})">${n < 2 ? 'Tālāk →' : 'Saglabāt'}</button></p>`;
+  tick(); scrollTo(0, 0);
+}
+
+const cls = (q, res) => res ? (ans[q.k] === q.a ? 'ok' : 'bad') : '';
+const note = (q, res) => res && ans[q.k] !== q.a ? `<div class="note">${q.k in ans ? 'Jūsu atbilde: ' + esc(q.o[ans[q.k]]) : 'Nav atbildes'}.<br><b>Pareizi: ${esc(q.o[q.a])}</b><br>${esc(q.why)}</div>` : '';
+const select = (q, res) => `<select data-k="${q.k}" class="${cls(q, res)}" ${res ? 'disabled' : ''}><option value="">—</option>${q.o.map((o, i) => `<option value="${i}" ${ans[q.k] === i ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+
+function task(n, res) {
+  const qs = Q.filter(q => q.t === n);
+  if (n === 0) return '<h2>1. uzdevums</h2><p><b>Lasiet tekstu un atzīmējiet, kurš no apgalvojumiem par to ir pareizs!</b></p>' +
+    qs.map((q, i) => `<div class="box">${D.t1[i].title ? `<b>${esc(D.t1[i].title)}</b>\n` : ''}${esc(D.t1[i].text)}</div>
+    <div class="q ${cls(q, res)}">${q.o.map((o, j) => `<label><input type="radio" name="${q.k}" data-k="${q.k}" value="${j}" ${ans[q.k] === j ? 'checked' : ''} ${res ? 'disabled' : ''}> ${esc(o)}</label>`).join('')}</div>${note(q, res)}`).join('');
+  if (n === 1) return '<h2>2. uzdevums</h2><p><b>Atrodiet, kurš sludinājums (A–D) atbilst katrai situācijai!</b></p>' +
+    blocks.map((b, k) => `<div class="ads">${b.map((id, j) => `<div class="ad">${esc(D.ads[id])}<b>${'ABCD'[j]}</b></div>`).join('')}</div>` +
+    qs.slice(2*k, 2*k+2).map((q, j) => `<div class="q sit"><p>${esc(D.pairs[2*k+j].situation)}</p>${select(q, res)}</div>${note(q, res)}`).join('')).join('');
+  return `<h2>3. uzdevums</h2><p><b>Lasiet tekstu un izvēlieties pareizo vārdu!</b></p><div class="gap"><h2>${esc(D.t3.title)}</h2>${esc(D.t3.text).replace(/\{([1-5])\}/g, (_, i) => select(qs[i-1], res))}</div>` +
+    qs.map((q, i) => res && ans[q.k] !== q.a ? `<b>${i+1}. vieta</b>${note(q, res)}` : '').join('');
+}
+
+function overview() {
+  let n = 0, last;
+  return '<h1>Pārbaudiet savas atbildes</h1><table><tr><th>Uzdevums</th><th>Jūsu atbilde</th><th></th></tr>' +
+    Q.map(q => { n = q.t === last ? n + 1 : 1; last = q.t;
+      return `<tr><td>${q.t+1}.${n}</td><td>${q.k in ans ? esc(q.o[ans[q.k]]) : '<b style="color:#c81e1e">nav atbildes</b>'}</td><td><button onclick="go(${q.t})">Labot</button></td></tr>`;
+    }).join('') + '</table><p><button class="on" onclick="submitExam()">Nodot eksāmenu</button></p>';
+}
+
+function submitExam() {
+  const empty = Q.length - Object.keys(ans).length;
+  if (!empty || confirm(`Nav atbildēti: ${empty}. Vai tiešām nodot?`)) finish();
+}
+
+function finish() {
+  if (done) return;
+  done = true; clearInterval(timer); $('bar').hidden = true;
+  const pts = t => Q.filter(q => (t === undefined || q.t === t) && ans[q.k] === q.a).length;
+  const passed = pts() >= 9;
+  $('app').innerHTML = `<div class="verdict" style="color:${passed ? '#1a8f2a' : '#c81e1e'}">${passed ? 'IR NOKĀRTOTS!<br>СДАНО' : 'NAV NOKĀRTOTS!<br>НЕ СДАНО'}</div>
+  <h1>${pts()} / 15 punkti (${Math.round(pts() / 15 * 100)} %)</h1>
+  <p style="text-align:center">1. uzdevums: ${pts(0)}/4 · 2. uzdevums: ${pts(1)}/6 · 3. uzdevums: ${pts(2)}/5</p>
+  <button onclick="load()">Jauns eksāmens</button><h1>Atbilžu analīze</h1>` + [0,1,2].map(n => task(n, true)).join('');
+  scrollTo(0, 0);
+}
+
+document.addEventListener('change', e => {
+  const k = e.target.dataset.k;
+  if (!k || done) return;
+  if (e.target.value === '') delete ans[k]; else ans[k] = +e.target.value;
+});
+start();
+</script>
+</body>
+</html>
