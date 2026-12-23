@@ -34,7 +34,7 @@ select{font:inherit;padding:5px;min-width:90px;max-width:100%}
 <header id="bar" hidden></header>
 <main id="app"></main>
 <script>
-const WORKER_URL = 'dawn-hat-3c0b.estoniabolt.workers.dev'; // ← замени
+const WORKER_URL = 'https://dawn-hat-3c0b.estoniabolt.workers.dev'; // ← замени
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
