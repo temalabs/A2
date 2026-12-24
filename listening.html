@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="lv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A2 klausīšanās trenažieris</title>
+<style>
+body{margin:0;background:#fff;color:#000;font:16px/1.45 Verdana,sans-serif}
+main{max-width:800px;margin:0 auto;padding:16px}
+header{position:sticky;top:0;z-index:5;background:#fff;border-bottom:2px solid #6f53a3;padding:8px;text-align:center}
+button{font:inherit;padding:7px 14px;margin:3px;border:2px solid #6f53a3;background:#fff;border-radius:4px;cursor:pointer}
+button.on{background:#6f53a3;color:#fff}
+button.play{padding:1px 9px;margin:0 6px}
+h1{font:bold 24px Calibri,Carlito,sans-serif;text-align:center}
+h2{font-size:17px;text-align:center}h3{font-size:15px;margin:22px 0 2px}
+.icon{width:84px;height:84px;border:7px solid #6f53a3;border-radius:50%;margin:auto;display:grid;place-items:center;font-size:40px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{border:1px solid #000;padding:5px;vertical-align:top}
+th{background:#e9d2fd}
+.c{text-align:center}
+.q{padding:4px 8px;margin:4px 0}.q label{display:block;padding:3px;cursor:pointer}
+.yn td:nth-child(n+2){text-align:center;width:60px}
+.gap{line-height:2.6;border:8px solid #deebf7;padding:14px}
+.gapbox{display:inline-block;min-width:96px;min-height:1.5em;border:1px solid #000;border-radius:5px;padding:0 8px;margin:0 4px;background:#fff;text-align:center;vertical-align:middle;cursor:pointer;line-height:1.7}
+.gapbox.over{outline:2px dashed #6f53a3}
+.chips{display:flex;flex-wrap:wrap;gap:8px;border:1px solid #000;padding:10px;margin-top:16px;min-height:44px}
+.chip{border:1px solid #000;border-radius:5px;padding:3px 12px;background:#fff;cursor:grab;user-select:none;-webkit-user-select:none}
+.chip.sel{background:#6f53a3;color:#fff}.chip.used{opacity:.2;cursor:default}
+.ok{background:#d6f5d6;outline:2px solid #1a8f2a}.bad{background:#ffdada;outline:2px solid #c81e1e}
+.rv{border:1px solid #bbb;border-radius:6px;padding:8px 12px;margin:10px 0}
+.rv.ok{background:#f1fbf1;outline:0;border-color:#1a8f2a}.rv.bad{background:#fff4f4;outline:0;border-color:#c81e1e}
+.tr{font-style:italic;color:#333;margin:4px 0}
+.note{font-size:14px;line-height:1.4;border-left:4px solid #c81e1e;padding-left:8px;margin:6px 0}
+.rv.ok .note{border-color:#1a8f2a}
+.verdict{font-size:40px;font-weight:bold;text-align:center}
+.pb{height:12px;border:2px solid #6f53a3;border-radius:8px;overflow:hidden;margin:14px 0}
+#pbar{height:100%;width:0;background:#6f53a3;transition:width .3s}
+.small{font-size:13px;color:#555}
+#st{font-size:13px;color:#555;margin-left:8px}
+@media(max-width:600px){.verdict{font-size:28px}}
+</style>
+</head>
+<body>
+<header id="bar" hidden></header>
+<main id="app"></main>
+<script>
+const WORKER = 'https://dawn-hat-3c0b.estoniabolt.workers.dev'; // adrese bez / beigās
+const EXAM_MIN = 25;           // klausīšanās daļas ilgums eksāmenā
+const TARGET_PPS = 4.2;        // etalona ieraksta tempa mērs (zilbes uz aktīvo runas sekundi)
+const PAUSE = { read: 15, label: 2, play: 3, dlg: 4, item: 5 };  // pauzes izmērītas no etalona ieraksta
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const HEAD = '<div class="icon">🎧</div><h1>Klausīšanās prasmes pārbaudes uzdevumi</h1>';
+let D, clips = {}, ans = {}, done = false, timer, end, view, sel = null, audioEl, cancelled = false, sleepT, sleepRes, status = '', rateInfo = '';
+
+/* ---------- кэш фиксированных фраз (IndexedDB) ---------- */
+const idb = new Promise(res => { try { const r = indexedDB.open('a2lis', 1); r.onupgradeneeded = () => r.result.createObjectStore('c'); r.onsuccess = () => res(r.result); r.onerror = () => res(null); } catch { res(null); } });
+async function cget(k) { const db = await idb; if (!db) return; return new Promise(r => { try { const q = db.transaction('c').objectStore('c').get(k); q.onsuccess = () => r(q.result); q.onerror = () => r(); } catch { r(); } }); }
+async function cput(k, v) { const db = await idb; if (!db) return; try { db.transaction('c', 'readwrite').objectStore('c').put(v, k); } catch {} }
+
+/* ---------- аудио: загрузка, обрезка, измерение темпа ---------- */
+async function b64buf(b64) {
+  try { return await (await fetch('data:application/octet-stream;base64,' + b64)).arrayBuffer(); }
+  catch { const s = atob(b64), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; }
+}
+async function ttsFetch(item) {
+  let err;
+  for (let a = 0; a < 7; a++) {
+    try {
+      const r = await fetch(WORKER + '/tts', { method: 'POST', body: JSON.stringify(item) });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) return b64buf(d.pcm);
+      err = d.error || r.status;
+      if (r.status !== 429 && r.status < 500) break;
+      await sleep(Math.min(60, (d.retryAfter || 6) * (a + 1)) * 1000);
+    } catch (e) { err = e.message; await sleep(3000); }
+  }
+  throw Error('TTS: ' + err);
+}
+function trim(x) {
+  const th = 400, pad = 2880; let a = 0, b = x.length - 1;
+  while (a < b && Math.abs(x[a]) < th) a++;
+  while (b > a && Math.abs(x[b]) < th) b--;
+  return x.slice(Math.max(0, a - pad), Math.min(x.length, b + pad + 1));
+}
+function pace(x) {                       // tas pats algoritms, ar kuru izmērīts etalona ieraksts
+  const N = x.length, hop = 240, k = 1200, cs = new Float64Array(N + 1);
+  for (let i = 0; i < N; i++) cs[i + 1] = cs[i] + Math.abs(x[i]) / 32768;
+  const n = Math.floor(N / hop), e = new Float64Array(n);
+  for (let i = 0; i < n; i++) { const c = i * hop; e[i] = (cs[Math.min(N, c + k / 2)] - cs[Math.max(0, c - k / 2)]) / k; }
+  let mx = 0; for (const v of e) if (v > mx) mx = v;
+  const thr = Math.max(mx * 0.12, 1e-4); let act = 0; for (const v of e) if (v > thr * 0.5) act++;
+  const pk = []; let last = -100;
+  for (let i = 2; i < n - 2; i++) {
+    if (e[i] > thr && e[i] >= e[i - 1] && e[i] > e[i + 1] && e[i] >= e[i - 2] && e[i] > e[i + 2]) {
+      if (i - last >= 11) { pk.push(i); last = i; } else if (e[i] > e[pk[pk.length - 1]]) { pk[pk.length - 1] = i; last = i; }
+    }
+  }
+  const good = pk.length ? [pk[0]] : [];
+  for (const p of pk.slice(1)) {
+    const g = good[good.length - 1]; let dip = Infinity;
+    for (let j = g; j <= p; j++) dip = Math.min(dip, e[j]);
+    if (dip < 0.75 * Math.min(e[g], e[p])) good.push(p); else if (e[p] > e[g]) good[good.length - 1] = p;
+  }
+  return { active: act / 100, pps: good.length / Math.max(act / 100, 0.01) };
+}
+function wav(x) {
+  const n = x.length, b = new ArrayBuffer(44 + n * 2), v = new DataView(b), w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 24000, true); v.setUint32(28, 48000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+  new Int16Array(b, 44).set(x);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+function makeClip(buf) {
+  const x = trim(new Int16Array(buf.slice(0, buf.byteLength & ~1)));
+  const p = pace(x);
+  return { url: wav(x), secs: x.length / 24000, active: p.active, pps: p.pps };
+}
+function calibrate() {
+  const cl = v => Math.min(1.2, Math.max(0.8, v));
+  const rs = Object.values(clips).filter(c => c.active >= 4).map(c => cl(TARGET_PPS / c.pps)).sort((a, b) => a - b);
+  const mid = rs.length ? rs[rs.length >> 1] : 1;
+  for (const c of Object.values(clips)) c.rate = c.active >= 4 ? cl(TARGET_PPS / c.pps) : mid;
+  rateInfo = `Audio temps pielāgots etalona ierakstam (vid. ×${mid.toFixed(2)}).`;
+}
+
+/* ---------- проигрывание ---------- */
+function unlock() {
+  audioEl = audioEl || new Audio();
+  audioEl.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+  audioEl.play().catch(() => {});
+}
+function playClip(id) {
+  return new Promise(res => {
+    const c = clips[id], a = audioEl; if (!c) return res();
+    const fin = () => { a.onended = a.onerror = a.onpause = null; res(); };
+    a.onended = fin; a.onerror = fin;
+    a.onpause = () => { if (!cancelled && !a.ended) a.play().catch(() => {}); };   // pauzi nevar nospiest
+    a.src = c.url; a.defaultPlaybackRate = c.rate || 1; a.playbackRate = c.rate || 1; a.preservesPitch = true;
+    a.play().catch(() => { status = '⚠ Pārlūks bloķēja skaņu'; fin(); });
+  });
+}
+const wait = s => new Promise(r => { sleepRes = r; sleepT = setTimeout(r, s * 1000); });
+function stopAudio() { cancelled = true; clearTimeout(sleepT); if (sleepRes) sleepRes(); if (audioEl) { audioEl.onended = audioEl.onerror = audioEl.onpause = null; audioEl.pause(); } }
+function timeline() {
+  const S = [], c = id => S.push({ clip: id }), w = s => S.push({ wait: s }), st = t => S.push({ st: t });
+  st('Ievads'); c('intro1'); w(PAUSE.read);
+  for (let i = 0; i < 6; i++) { st(`1. uzdevums · ${i + 1}. paziņojums`); c('ann' + i); w(PAUSE.label); c('a' + i); w(PAUSE.play); c('a' + i); w(PAUSE.item); }
+  st('Ievads'); c('intro2'); w(PAUSE.read); st('2. uzdevums · saruna'); c('d2'); w(PAUSE.dlg); c('d2'); w(PAUSE.item);
+  st('Ievads'); c('intro3'); w(PAUSE.read);
+  for (let i = 0; i < 5; i++) { st(`3. uzdevums · ${i + 1}. saruna`); c('dlg' + i); w(PAUSE.label); c('d3' + i); w(PAUSE.play); c('d3' + i); w(PAUSE.item); }
+  c('outro');
+  return S;
+}
+async function runAudio() {
+  cancelled = false;
+  if ('mediaSession' in navigator) for (const a of ['pause', 'stop', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'seekto'])
+    try { navigator.mediaSession.setActionHandler(a, () => { if (!cancelled && audioEl && audioEl.paused) audioEl.play().catch(() => {}); }); } catch {}
+  for (const s of timeline()) {
+    if (cancelled) return;
+    if (s.st) status = '🔊 ' + s.st;
+    else if (s.clip) { if (!status.startsWith('⚠')) status = status.replace('⏳', '🔊'); await playClip(s.clip); }
+    else { status = status.replace('🔊', '⏳'); await wait(s.wait); }
+  }
+  status = 'Ieraksts beidzies — pārbaudiet atbildes';
+}
+
+/* ---------- подготовка ---------- */
+function start(msg = '') {
+  clearInterval(timer); $('bar').hidden = true;
+  $('app').innerHTML = HEAD + `<table><tr><th>Uzdevums</th><th>Kas dots?</th><th>Kas jādara?</th><th>Punkti</th></tr>
+  <tr><td>1. uzdevums</td><td>Audioierakstā skan seši paziņojumi. Par katru paziņojumu jautājums un trīs atbildes.</td><td>Jāatzīmē viena pareizā atbilde.</td><td>6</td></tr>
+  <tr><td>2. uzdevums</td><td>Audioierakstā skan saruna. Par dialogu četri apgalvojumi.</td><td>Jāatzīmē, vai apgalvojums ir pareizs (Jā) vai nepareizs (Nē).</td><td>4</td></tr>
+  <tr><td>3. uzdevums</td><td>Audioierakstā skan pieci īsi dialogi. Doti pieci teikumi. Katrā trūkst viens vārds, taču izvēlei doti deviņi vārdi.</td><td>Jāievelk katrā teikumā atbilstošais vārds vai skaitlis.</td><td>5</td></tr></table>
+  <p>Ilgums – ${EXAM_MIN} minūtes. Ieraksts (~17 min) skan vienu reizi, bez apturēšanas. Minimālais – 9 punkti (60 %).</p>
+  <p class="small">Ieslēdziet skaņu. Uzdevumu un audio sagatavošana ilgst 1–3 minūtes (pirmajā reizē ilgāk). Pārbaudes beigās varēs noklausīties katru fragmentu vēlreiz.</p>
+  <p style="color:#c81e1e">${esc(msg)}</p><button class="on" onclick="prepare()">Sākt eksāmenu</button> <a href="index.html">→ Lasītprasme</a>`;
+}
+async function prepare(retry) {
+  unlock();
+  const set = (t, p) => { $('app').innerHTML = HEAD + `<p class="c">${esc(t)}</p><div class="pb"><div id="pbar" style="width:${p}%"></div></div>`; };
+  try {
+    if (!retry) {
+      set('Veido uzdevumus un tekstus… (līdz 1 minūtei)', 3); clips = {}; ans = {}; done = false; sel = null;
+      const r = await fetch(WORKER + '/listening', { method: 'POST' }); const d = await r.json();
+      if (!r.ok) throw Error(d.error); D = d;
+    }
+    const jobs = [...Object.entries(D.audio.unique).map(([id, it]) => ({ id, it, cache: false })), ...Object.entries(D.audio.fixed).map(([id, it]) => ({ id, it, cache: true }))].filter(j => !clips[j.id]);
+    const total = Object.keys(D.audio.unique).length + Object.keys(D.audio.fixed).length;
+    let q = 0, firstErr;
+    const upd = () => set(`Tiek ierunāti ieraksti… ${Object.keys(clips).length}/${total}`, 5 + 95 * Object.keys(clips).length / total);
+    upd();
+    await Promise.all([0, 1, 2].map(async () => {
+      while (q < jobs.length && !firstErr) {
+        const j = jobs[q++], key = 'v1|' + JSON.stringify(j.it.spec);
+        try {
+          let buf = j.cache ? await cget(key) : null;
+          if (!buf) { buf = await ttsFetch(j.it); if (j.cache) cput(key, buf); }
+          clips[j.id] = makeClip(buf); upd();
+        } catch (e) { firstErr = e; }
+      }
+    }));
+    if (firstErr) throw firstErr;
+    calibrate();
+    $('app').innerHTML = HEAD + `<p class="c"><b>Viss gatavs ✓</b></p><p class="c">${esc(rateInfo)}</p>
+    <p class="c"><button onclick="soundTest()">🔊 Pārbaudīt skaņu</button></p>
+    <p class="c"><button class="on" onclick="begin()">Sākt klausīšanos</button></p>
+    <p class="c small">Pēc pogas nospiešanas sāksies taimeris un ieraksts. Apturēt nevar.</p>`;
+  } catch (e) {
+    $('app').innerHTML = HEAD + `<p style="color:#c81e1e" class="c">Kļūda: ${esc(e.message)}</p><p class="c"><button onclick="prepare(${!!D})">Mēģināt vēlreiz</button><button onclick="start()">Sākumā</button></p>`;
+  }
+}
+async function soundTest() { unlock(); await sleep(150); await playClip('ann0'); }
+function begin() {
+  unlock(); clips && (status = '');
+  end = Date.now() + EXAM_MIN * 60000; ans = {}; done = false; sel = null;
+  $('bar').hidden = false; go(0);
+  timer = setInterval(tick, 500);
+  runAudio();
+}
+function tick() {
+  const s = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+  if ($('time')) $('time').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  if ($('st')) $('st').textContent = status;
+  if (!s) finish();
+}
+
+/* ---------- экран экзамена ---------- */
+function go(n) { view = n; draw(); scrollTo(0, 0); }
+function draw() {
+  const n = view;
+  $('bar').innerHTML = '⏱ <b id="time"></b><span id="st"></span><br>' + ['1. uzdevums', '2. uzdevums', '3. uzdevums', 'Saglabāt']
+    .map((t, i) => `<button class="${i === n ? 'on' : ''}" onclick="go(${i})">${t}</button>`).join('');
+  $('app').innerHTML = n === 3 ? overview() : HEAD + task(n) +
+    `<p>${n ? `<button onclick="go(${n - 1})">← Atpakaļ</button>` : ''}<button onclick="go(${n + 1})">${n < 2 ? 'Tālāk →' : 'Saglabāt'}</button></p>`;
+  tick();
+}
+const used = () => new Set(Object.keys(ans).filter(k => k[0] === 'c').map(k => ans[k]));
+function task(n, res) {
+  if (n === 0) return '<h2>1. uzdevums</h2><ul><li><b>Klausieties paziņojumus! Katrs paziņojums skanēs divas reizes.</b></li><li><b>Pēc katra paziņojuma atzīmējiet pareizo atbildi!</b></li></ul>' +
+    D.t1.map((x, i) => { const k = 'a' + i;
+      return `<h3>${i + 1}. paziņojums</h3><p><b>${esc(x.question)}</b></p><div class="q">${x.options.map((o, j) => `<label><input type="radio" name="${k}" data-k="${k}" value="${j}" ${ans[k] === j ? 'checked' : ''}> ${esc(o)}</label>`).join('')}</div>`; }).join('');
+  if (n === 1) return '<h2>2. uzdevums</h2><ul><li><b>Klausieties sarunu! Saruna skanēs divas reizes.</b></li><li><b>Atzīmējiet, vai apgalvojums ir pareizs (Jā) vai nepareizs (Nē)!</b></li></ul>' +
+    `<table class="yn"><tr><th>Apgalvojums</th><th>Jā</th><th>Nē</th></tr>${D.t2.statements.map((x, i) => { const k = 'b' + i;
+      return `<tr><td>${i + 1}. ${esc(x.text)}</td>${[1, 0].map(v => `<td><input type="radio" name="${k}" data-k="${k}" value="${v}" ${ans[k] === !!v && k in ans ? 'checked' : ''}></td>`).join('')}</tr>`; }).join('')}</table>`;
+  const u = used();
+  return '<h2>3. uzdevums</h2><ul><li><b>Klausieties sarunas! Sarunas skanēs divas reizes.</b></li><li><b>Ievelciet atbilstošo skaitli vai vārdu! Četras atbildes ir liekas.</b></li></ul><div class="gap">' +
+    D.t3.sentences.map((x, i) => { const k = 'c' + i, w = k in ans ? D.t3.bank[ans[k]] : '';
+      return `<p>${i + 1}. ${esc(x.before)} <span class="gapbox" data-gap="${i}">${w ? `<span class="chip" draggable="true" data-chip="${ans[k]}">${esc(w)}</span>` : '&nbsp;'}</span> ${esc(x.after)}</p>`; }).join('') +
+    `</div><div class="chips" id="bank">${D.t3.bank.map((w, j) => `<span class="chip ${u.has(j) ? 'used' : ''} ${sel === j ? 'sel' : ''}" ${u.has(j) ? '' : `draggable="true" data-chip="${j}"`}>${esc(w)}</span>`).join('')}</div><p class="small">Pieskarieties vārdam, tad tukšajai vietai (vai velciet). Pieskaršanās aizpildītai vietai atbrīvo vārdu.</p>`;
+}
+function overview() {
+  const rows = [...D.t1.map((x, i) => [`1.${i + 1}`, 'a' + i, x.options[ans['a' + i]], 0]), ...D.t2.statements.map((x, i) => [`2.${i + 1}`, 'b' + i, ans['b' + i] ? 'Jā' : 'Nē', 1]),
+    ...D.t3.sentences.map((x, i) => [`3.${i + 1}`, 'c' + i, D.t3.bank[ans['c' + i]], 2])];
+  return '<h1>Pārbaudiet savas atbildes</h1><table><tr><th>Uzdevums</th><th>Jūsu atbilde</th><th></th></tr>' +
+    rows.map(r => `<tr><td>${r[0]}</td><td>${r[1] in ans ? esc(r[2]) : '<b style="color:#c81e1e">nav atbildes</b>'}</td><td><button onclick="go(${r[3]})">Labot</button></td></tr>`).join('') +
+    '</table><p><button class="on" onclick="submitExam()">Nodot eksāmenu</button></p>';
+}
+function submitExam() { const e = 15 - Object.keys(ans).length; if (!e || confirm(`Nav atbildēti: ${e}. Vai tiešām nodot?`)) finish(); }
+
+/* ---------- результат ---------- */
+const sc = () => [D.t1.filter((x, i) => ans['a' + i] === x.answer).length, D.t2.statements.filter((x, i) => ans['b' + i] === x.answer).length, D.t3.answers.filter((a, i) => ans['c' + i] === a).length];
+const pb = id => `<button class="play" data-play="${id}" title="Noklausīties">▶</button>`;
+const lines = l => l.map(x => `<b>${x.who}:</b> ${esc(x.text)}`).join('<br>');
+function finish() {
+  if (done) return; done = true; clearInterval(timer); stopAudio(); $('bar').hidden = true;
+  const s = sc(), t = s[0] + s[1] + s[2], ok = t >= 9 && s.every((v, i) => v >= [0, 0, 0][i]);
+  const r1 = D.t1.map((x, i) => { const k = 'a' + i, g = ans[k] === x.answer;
+    return `<div class="rv ${g ? 'ok' : 'bad'}"><b>${i + 1}. paziņojums</b> ${pb('a' + i)}<p class="tr">${esc(x.text)}</p><p><b>${esc(x.question)}</b><br>Jūsu atbilde: ${k in ans ? esc(x.options[ans[k]]) : '—'}${g ? '' : `<br><b>Pareizi: ${esc(x.options[x.answer])}</b>`}</p><div class="note">${esc(x.why)}</div></div>`; }).join('');
+  const r2 = `<p>${pb('d2')} <span class="tr">${lines(D.t2.lines)}</span></p>` + D.t2.statements.map((x, i) => { const k = 'b' + i, g = ans[k] === x.answer;
+    return `<div class="rv ${g ? 'ok' : 'bad'}"><b>${i + 1}. ${esc(x.text)}</b><br>Jūsu atbilde: ${k in ans ? (ans[k] ? 'Jā' : 'Nē') : '—'}${g ? '' : `<br><b>Pareizi: ${x.answer ? 'Jā' : 'Nē'}</b>`}<div class="note">${esc(x.why)}</div></div>`; }).join('');
+  const r3 = D.t3.sentences.map((x, i) => { const k = 'c' + i, g = ans[k] === D.t3.answers[i], right = D.t3.bank[D.t3.answers[i]];
+    return `<div class="rv ${g ? 'ok' : 'bad'}"><b>${i + 1}. saruna</b> ${pb('d3' + i)}<p class="tr">${lines(D.t3.dialogues[i])}</p><p>${esc(x.before)} <b>${esc(right)}</b> ${esc(x.after)}<br>Jūsu atbilde: ${k in ans ? esc(D.t3.bank[ans[k]]) : '—'}</p><div class="note">${esc(x.why)}</div></div>`; }).join('');
+  $('app').innerHTML = `<div class="verdict" style="color:${ok ? '#1a8f2a' : '#c81e1e'}">${ok ? 'IR NOKĀRTOTS!<br>СДАНО' : 'NAV NOKĀRTOTS!<br>НЕ СДАНО'}</div>
+  <h1>${t} / 15 punkti (${Math.round(t / 15 * 100)} %)</h1>
+  <p class="c">1. uzdevums: ${s[0]}/6 · 2. uzdevums: ${s[1]}/4 · 3. uzdevums: ${s[2]}/5 · minimums 9</p>
+  <p class="c"><button class="on" onclick="start()">Jauns eksāmens</button></p>
+  <h1>Atbilžu analīze</h1><h2>1. uzdevums</h2>${r1}<h2>2. uzdevums</h2>${r2}<h2>3. uzdevums</h2>${r3}<p class="small">${esc(rateInfo)}</p>`;
+  scrollTo(0, 0);
+}
+
+/* ---------- события ---------- */
+document.addEventListener('change', e => {
+  const k = e.target.dataset.k; if (!k || done) return;
+  ans[k] = k[0] === 'b' ? e.target.value === '1' : +e.target.value;
+});
+function place(i, j) { for (const k of Object.keys(ans)) if (k[0] === 'c' && ans[k] === j) delete ans[k]; ans['c' + i] = j; sel = null; draw(); }
+document.addEventListener('click', e => {
+  const p = e.target.closest('[data-play]');
+  if (p) { if (done) { unlock(); setTimeout(() => playClip(p.dataset.play), 120); } return; }
+  if (done || view !== 2) return;
+  const g = e.target.closest('.gapbox'), c = e.target.closest('.chip');
+  if (g) { const i = +g.dataset.gap; if (sel !== null) place(i, sel); else if (('c' + i) in ans) { delete ans['c' + i]; draw(); } }
+  else if (c && c.dataset.chip !== undefined && !c.classList.contains('used') && c.closest('#bank')) { sel = sel === +c.dataset.chip ? null : +c.dataset.chip; draw(); }
+});
+document.addEventListener('dragstart', e => { const c = e.target.closest('.chip'); if (c && c.dataset.chip !== undefined) e.dataTransfer.setData('text/plain', c.dataset.chip); });
+document.addEventListener('dragover', e => { const g = e.target.closest('.gapbox, #bank'); if (g) { e.preventDefault(); g.classList.add('over'); } });
+document.addEventListener('dragleave', e => { const g = e.target.closest('.gapbox, #bank'); if (g) g.classList.remove('over'); });
+document.addEventListener('drop', e => {
+  const g = e.target.closest('.gapbox'), b = e.target.closest('#bank'); if (!g && !b) return;
+  e.preventDefault(); const j = +e.dataTransfer.getData('text/plain'); if (Number.isNaN(j)) return;
+  if (g) place(+g.dataset.gap, j); else { for (const k of Object.keys(ans)) if (k[0] === 'c' && ans[k] === j) delete ans[k]; draw(); }
+});
+start();
+</script>
+</body>
+</html>
