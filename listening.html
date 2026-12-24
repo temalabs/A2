@@ -54,6 +54,12 @@ const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const HEAD = '<div class="icon">🎧</div><h1>Klausīšanās prasmes pārbaudes uzdevumi</h1>';
 let D, clips = {}, ans = {}, done = false, timer, end, view, sel = null, audioEl, cancelled = false, sleepT, sleepRes, status = '', rateInfo = '';
+let useGemini = false, speakToken = 0, bRate = 0.85;
+const TARGET_SPS = 3.4;   // etalona ieraksta temps: zilbes sekundē, ieskaitot pauzes
+const MALE = new Set(['Charon', 'Orus', 'Iapetus', 'Alnilam', 'Sadaltager', 'Umbriel']);
+const synth = window.speechSynthesis;
+const lvVoices = () => synth ? synth.getVoices().filter(v => /^lv/i.test(v.lang)) : [];
+const syl = t => (t.match(/[aeiouāēīōū]+/gi) || []).length;
 
 /* ---------- кэш фиксированных фраз (IndexedDB) ---------- */
 const idb = new Promise(res => { try { const r = indexedDB.open('a2lis', 1); r.onupgradeneeded = () => r.result.createObjectStore('c'); r.onsuccess = () => res(r.result); r.onerror = () => res(null); } catch { res(null); } });
@@ -65,16 +71,19 @@ async function b64buf(b64) {
   try { return await (await fetch('data:application/octet-stream;base64,' + b64)).arrayBuffer(); }
   catch { const s = atob(b64), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; }
 }
+let coolUntil = 0, limited = false;
 async function ttsFetch(item) {
   let err;
-  for (let a = 0; a < 7; a++) {
+  for (let a = 0; a < 10; a++) {
+    const w = coolUntil - Date.now(); if (w > 0) await sleep(w);
     try {
       const r = await fetch(WORKER + '/tts', { method: 'POST', body: JSON.stringify(item) });
       const d = await r.json().catch(() => ({}));
       if (r.ok) return b64buf(d.pcm);
       err = d.error || r.status;
-      if (r.status !== 429 && r.status < 500) break;
-      await sleep(Math.min(60, (d.retryAfter || 6) * (a + 1)) * 1000);
+      if (r.status === 429) { limited = true; coolUntil = Math.max(coolUntil, Date.now() + Math.min(45, (d.retryAfter || 8) * (a + 1)) * 1000); continue; }
+      if (r.status < 500) break;
+      await sleep(3000);
     } catch (e) { err = e.message; await sleep(3000); }
   }
   throw Error('TTS: ' + err);
@@ -127,12 +136,39 @@ function calibrate() {
 }
 
 /* ---------- проигрывание ---------- */
+function say(text, voice, pitch) {
+  return new Promise(res => {
+    const u = new SpeechSynthesisUtterance(text), t0 = Date.now(); let fin = false;
+    u.lang = 'lv-LV'; if (voice) u.voice = voice; u.pitch = pitch; u.rate = bRate;
+    const end = ok => { if (fin) return; fin = true; clearTimeout(tm);
+      const s = (Date.now() - t0) / 1000;
+      if (ok && syl(text) >= 8 && s > 0.8) bRate = Math.min(1.25, Math.max(0.55, bRate * Math.pow(TARGET_SPS / (syl(text) / s), 0.6)));   // temps pielāgojas etalonam
+      res(); };
+    u.onend = () => end(true); u.onerror = () => end(false); u.onpause = () => synth.resume();
+    const tm = setTimeout(() => { synth.cancel(); end(false); }, text.length * 150 / u.rate + 8000);
+    synth.speak(u);
+  });
+}
+async function speakClip(c) {
+  synth.cancel(); const my = ++speakToken, vs = lvVoices();
+  for (let i = 0; i < c.spec.turns.length; i++) {
+    const t = c.spec.turns[i], male = MALE.has(c.spec.voices[t.s]);
+    const voice = vs.length ? vs[t.s % vs.length] : null, pitch = c.spec.kind === 'narr' ? 1 : (male ? 0.8 : 1.15);
+    for (const part of t.text.match(/[^.!?]+[.!?]*/g) || [t.text]) {
+      if (my !== speakToken) return;
+      if (part.trim()) await say(part.trim(), voice, pitch);
+    }
+    if (my === speakToken && i < c.spec.turns.length - 1) await sleep(350);
+  }
+}
+
 function unlock() {
   audioEl = audioEl || new Audio();
   audioEl.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
   audioEl.play().catch(() => {});
 }
-function playClip(id) {
+function playClip(id) { const c = clips[id]; return c && c.browser ? speakClip(c) : playAudioClip(id); }
+function playAudioClip(id) {
   return new Promise(res => {
     const c = clips[id], a = audioEl; if (!c) return res();
     const fin = () => { a.onended = a.onerror = a.onpause = null; res(); };
@@ -143,7 +179,7 @@ function playClip(id) {
   });
 }
 const wait = s => new Promise(r => { sleepRes = r; sleepT = setTimeout(r, s * 1000); });
-function stopAudio() { cancelled = true; clearTimeout(sleepT); if (sleepRes) sleepRes(); if (audioEl) { audioEl.onended = audioEl.onerror = audioEl.onpause = null; audioEl.pause(); } }
+function stopAudio() { cancelled = true; speakToken++; if (synth) synth.cancel(); clearTimeout(sleepT); if (sleepRes) sleepRes(); if (audioEl) { audioEl.onended = audioEl.onerror = audioEl.onpause = null; audioEl.pause(); } }
 function timeline() {
   const S = [], c = id => S.push({ clip: id }), w = s => S.push({ wait: s }), st = t => S.push({ st: t });
   st('Ievads'); c('intro1'); w(PAUSE.read);
@@ -175,25 +211,47 @@ function start(msg = '') {
   <tr><td>2. uzdevums</td><td>Audioierakstā skan saruna. Par dialogu četri apgalvojumi.</td><td>Jāatzīmē, vai apgalvojums ir pareizs (Jā) vai nepareizs (Nē).</td><td>4</td></tr>
   <tr><td>3. uzdevums</td><td>Audioierakstā skan pieci īsi dialogi. Doti pieci teikumi. Katrā trūkst viens vārds, taču izvēlei doti deviņi vārdi.</td><td>Jāievelk katrā teikumā atbilstošais vārds vai skaitlis.</td><td>5</td></tr></table>
   <p>Ilgums – ${EXAM_MIN} minūtes. Ieraksts (~17 min) skan vienu reizi, bez apturēšanas. Minimālais – 9 punkti (60 %).</p>
-  <p class="small">Ieslēdziet skaņu. Uzdevumu un audio sagatavošana ilgst 1–3 minūtes (pirmajā reizē ilgāk). Pārbaudes beigās varēs noklausīties katru fragmentu vēlreiz.</p>
+  <p class="small">Ieslēdziet skaņu. Pārbaudes beigās varēs noklausīties katru fragmentu vēlreiz.</p>
+  <p class="small" id="vi"></p>
+  <p class="small"><label><input type="checkbox" id="gm"> Gemini balsis (labāka kvalitāte, bet bezmaksas kvota ātri beidzas; sagatavošana 3+ min)</label></p>
   <p style="color:#c81e1e">${esc(msg)}</p><button class="on" onclick="prepare()">Sākt eksāmenu</button> <a href="index.html">→ Lasītprasme</a>`;
+  const vi = () => { const n = lvVoices().length; if ($('vi')) $('vi').textContent = n ? `✓ Ierīcē atrasta latviešu balss (${n}).` : '⚠ Latviešu balss ierīcē nav atrasta (Android: Iestatījumi → Teksta pārveide runā → Google → balss dati → latviešu).'; };
+  vi(); if (synth) synth.onvoiceschanged = vi;
 }
 async function prepare(retry) {
+  if ($('gm')) useGemini = $('gm').checked;
   unlock();
-  const set = (t, p) => { $('app').innerHTML = HEAD + `<p class="c">${esc(t)}</p><div class="pb"><div id="pbar" style="width:${p}%"></div></div>`; };
+  const set = (t, p) => { $('app').innerHTML = HEAD + `<p class="c">${esc(t)}</p><div class="pb"><div id="pbar" style="width:${p}%"></div></div><p class="c small" id="pst"></p>`; };
+  limited = false; coolUntil = 0;
+  const t0 = Date.now();
+  const iv = setInterval(() => { const el = $('pst'); if (!el) return; const s = Math.round((Date.now() - t0) / 1000), c = Math.ceil((coolUntil - Date.now()) / 1000);
+    el.textContent = `Pagājis ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` + (c > 0 ? ` · Google ierobežo pieprasījumus, gaidām ${c} s…` : ''); }, 1000);
   try {
     if (!retry) {
       set('Veido uzdevumus un tekstus… (līdz 1 minūtei)', 3); clips = {}; ans = {}; done = false; sel = null;
       const r = await fetch(WORKER + '/listening', { method: 'POST' }); const d = await r.json();
       if (!r.ok) throw Error(d.error); D = d;
     }
-    const jobs = [...Object.entries(D.audio.unique).map(([id, it]) => ({ id, it, cache: false })), ...Object.entries(D.audio.fixed).map(([id, it]) => ({ id, it, cache: true }))].filter(j => !clips[j.id]);
+    const len = it => it.spec.turns.reduce((n, t) => n + t.text.length, 0);
+    if (!useGemini) {                                   // bezmaksas režīms: ierīces balss, bez TTS pieprasījumiem
+      for (const [id, it] of [...Object.entries(D.audio.unique), ...Object.entries(D.audio.fixed)]) clips[id] = { browser: true, spec: it.spec };
+      rateInfo = 'Ierīces balss; temps automātiski tuvināts etalona ierakstam.';
+      const n = lvVoices().length;
+      $('app').innerHTML = HEAD + `<p class="c"><b>Viss gatavs ✓</b></p>` +
+        (n ? `<p class="c small">Atrasta latviešu balss (${n}).</p>` : `<p style="color:#c81e1e" class="c">⚠ Šajā ierīcē nav latviešu balss. Android: Iestatījumi → Valoda → Teksta pārveide runā → Google → Instalēt balss datus → latviešu. Bez tās skanēs nepareizi.</p>`) +
+        `<p class="c"><button onclick="soundTest()">🔊 Pārbaudīt skaņu</button></p><p class="c"><button class="on" onclick="begin()">Sākt klausīšanos</button></p>
+        <p class="c small">Pēc pogas nospiešanas sāksies taimeris un ieraksts. Apturēt nevar.</p>`;
+      clearInterval(iv); return;
+    }
+    const jobs = [...Object.entries(D.audio.unique).map(([id, it]) => ({ id, it, cache: false })).sort((x, y) => len(y.it) - len(x.it)),
+      ...Object.entries(D.audio.fixed).map(([id, it]) => ({ id, it, cache: true }))].filter(j => !clips[j.id]);   // garākie vispirms
     const total = Object.keys(D.audio.unique).length + Object.keys(D.audio.fixed).length;
     let q = 0, firstErr;
     const upd = () => set(`Tiek ierunāti ieraksti… ${Object.keys(clips).length}/${total}`, 5 + 95 * Object.keys(clips).length / total);
     upd();
-    await Promise.all([0, 1, 2].map(async () => {
+    await Promise.all([0, 1, 2, 3, 4].map(async wi => {
       while (q < jobs.length && !firstErr) {
+        if (limited && wi >= 2) return;      // pēc 429 paliek tikai 2 paralēli pieprasījumi
         const j = jobs[q++], key = 'v1|' + JSON.stringify(j.it.spec);
         try {
           let buf = j.cache ? await cget(key) : null;
@@ -202,6 +260,7 @@ async function prepare(retry) {
         } catch (e) { firstErr = e; }
       }
     }));
+    clearInterval(iv);
     if (firstErr) throw firstErr;
     calibrate();
     $('app').innerHTML = HEAD + `<p class="c"><b>Viss gatavs ✓</b></p><p class="c">${esc(rateInfo)}</p>
@@ -209,6 +268,7 @@ async function prepare(retry) {
     <p class="c"><button class="on" onclick="begin()">Sākt klausīšanos</button></p>
     <p class="c small">Pēc pogas nospiešanas sāksies taimeris un ieraksts. Apturēt nevar.</p>`;
   } catch (e) {
+    clearInterval(iv);
     $('app').innerHTML = HEAD + `<p style="color:#c81e1e" class="c">Kļūda: ${esc(e.message)}</p><p class="c"><button onclick="prepare(${!!D})">Mēģināt vēlreiz</button><button onclick="start()">Sākumā</button></p>`;
   }
 }
